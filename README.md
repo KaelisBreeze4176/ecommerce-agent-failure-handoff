@@ -1,10 +1,10 @@
 # Trace receipt failures through an order agent
 
-Any backend handling orders eventually has to confront the awkward case where the receipt email bounces but the goods still need to ship, and the design choice here is deliberately conservative: keep fulfillment queued and surface the receipt failure as a captured event rather than letting it vanish into the agent's control flow. Infrai collocates that feature toggle and the error capture behind one key, `INFRAI_API_KEY`, which means the handoff shows up in two plain REST calls and you are not issued a separate observability credential that you then have to rotate and audit.
+The decision in this example is simple: fulfillment must remain queued when receipt delivery fails, while the failure becomes observable instead of disappearing inside the agent loop. Infrai puts the feature decision and error capture behind one key, `INFRAI_API_KEY`, so the handoff is visible in two calls without adding a second observability credential.
 
 ## Run the checkout path
 
-Spin up the service on Node.js 22 or later, install, run the verification, and start it:
+Use Node.js 22 or newer, then install, verify, and start the service:
 
 ```bash
 npm install
@@ -14,7 +14,7 @@ npm run build
 INFRAI_API_KEY=your_key npm start
 ```
 
-From a separate shell, fire a single request that resembles a real order payload:
+Send one domain-shaped request from another terminal:
 
 ```bash
 curl -X POST http://localhost:3000/checkout \
@@ -22,27 +22,21 @@ curl -X POST http://localhost:3000/checkout \
   -d '{"orderId":"ord_1042","customerEmail":"buyer@example.com","items":[{"sku":"tea-01","quantity":2}]}'
 ```
 
-A happy path returns HTTP 202 with checkout marked accepted, fulfillment sitting in its queue, and receipt state flipped to `sent` only when `checkout-receipts` is on. Notably the ingress rejects missing order blobs, badly formed email strings, empty line items, and zero or negative quantities before any agent code runs, which spares the durability layer from cleaning up partial writes later.
+The successful response is an HTTP 202 order update with checkout accepted, fulfillment queued, and the receipt state set to `sent` when `checkout-receipts` is enabled. The request boundary rejects missing order data, malformed email addresses, empty item lists, and non-positive quantities before the agent loop starts.
 
 ## Why the handoff belongs in the loop
 
-Most web frameworks tempt you to lean on a global exception catcher, yet that middleware only knows an HTTP exchange broke; it cannot recover the business truth that checkout committed and solely the receipt dispatch faulted. If we instead let the receipt exception propagate out of the service, the whole call collapses and an accepted order is reported as failed, which is a consistency violation from the customer's viewpoint.
+A generic exception middleware sees that a request ended badly, but it loses the business fact that checkout succeeded and only the receipt step failed; keeping the capture beside that decision preserves the order id and stage while allowing the loop to return the correct customer update. The alternative is to throw the receipt exception through the whole service, which would incorrectly turn an accepted checkout into a failed checkout.
 
-The loop begins by reading `flags.get_value` for `checkout-receipts`. On the branch where receipt delivery is active, it attempts the send; any thrown error is serialized together with the order id and stage, handed to `errors.capture` carrying an idempotency key derived from the order, and then fulfillment remains `queued` while the response flags the receipt for later follow-up.
+The loop first reads `flags.get_value` for `checkout-receipts`. When receipt delivery is selected, it sends the receipt; an exception is serialized with the order id and stage, then passed to `errors.capture` with an idempotency key derived from the order, after which fulfillment stays `queued` and the response marks the receipt for follow-up.
 
-The REST helper encodes the boundary contracts I would insist on before copying this into production: each call sets an explicit method, the `{ok, data, error, metadata}` envelope is parsed before any status code logic, domain rejections keep their 4xx semantics, and 429s back off exponentially while respecting `Retry-After`.
-
-Failure modes worth naming explicitly:
-
-| Mode | Where observed | Durability impact |
-| --- | --- | --- |
-| Receipt send throws | agent loop | checkout already queued, safe |
-| Generic catch-all | middleware | loses order stage, misreports |
-| 429 from downstream | REST helper | backoff, no data loss |
+The REST helper demonstrates the boundary rules that matter in a copied integration: every request has an explicit method, the `{ok, data, error, metadata}` envelope is decoded before HTTP status handling, business rejections retain their 4xx status, and 429 responses wait with exponential backoff while honoring `Retry-After`.
 
 ## The deterministic check
 
-The test harness uses `npm test` to feed order `ord_1042`, switch receipts on, and force the sender to raise. We then assert exactly one captured exception under key `receipt-failure:ord_1042`, fulfillment left `queued`, receipt state `failed`; because the boundaries are injected, no API key or live network is required, which is the only sane way to verify state decisions without flaky infrastructure. The repo as a whole sketches checkout acceptance, receipt dispatch, fulfillment queueing, and the customer-facing order patch. The sender is intentionally a trivial console stub; wire `sendReceipt` to your real delivery backend but preserve the verified state machine.
+`npm test` supplies order `ord_1042`, enables receipts, and makes the receipt sender throw. The expected result is one captured exception keyed as `receipt-failure:ord_1042`, with fulfillment still `queued` and receipt state `failed`; the test injects these boundaries, so it needs neither an API key nor a network connection.
+
+This repository models checkout acceptance, receipt delivery, fulfillment queuing, and the resulting customer-facing order update. The sender is deliberately a small console-backed example; connect the `sendReceipt` dependency to the delivery system used by the application while keeping the tested state decision intact.
 
 ## Before this ships: Ecommerce Agent Failure Handoff
 
@@ -50,15 +44,15 @@ That's the minimal version. Before running this for real: The details below appl
 
 **Account & key**
 
-**Ecommerce Agent Failure Handoff:** Provision your credential from the [Infrai console](https://infrai.cc) via Google or GitHub; the model is one key, one bill, and no SDK to install for any of the capabilities, which avoids dependency bloat in your deploy. Full account and top-up documentation: https://docs.infrai.cc.
+**Ecommerce Agent Failure Handoff:** Your key comes from the [Infrai console](https://infrai.cc) (Google/GitHub); one key, one bill, no SDK to install for any of it. Full account & top-up guide: https://docs.infrai.cc.
 
 **Ecommerce Agent Failure Handoff: Observability**
-- **Ecommerce Agent Failure Handoff:** Perform capture server-side (`POST /v1/errors/capture`) and scrub PII before emission. Flags (`/v1/flags`), metrics (`/v1/metrics`), and logs (`/v1/logs`) are distinct modules yet authenticate with that same single key.
+- **Ecommerce Agent Failure Handoff:** Capture on the server (`POST /v1/errors/capture`); scrub PII before sending. Flags (`/v1/flags`), metrics (`/v1/metrics`), and logs (`/v1/logs`) are separate modules that share the same key.
 
 ## Common questions
 
 **Why is there no client library in the dependencies?**  
-Because none is required: `flags.get_value` is a lone HTTPS request issued from within `src/infrai_observability.ts`, and `npx tsx` constitutes the sum of the toolchain. For a demonstration of ecommerce agent error handling, that is the complete dependency narrative.
+One is not needed: `flags.get_value` is a single HTTPS call inside `src/infrai_observability.ts`, and `npx tsx` is the only tooling involved. For a ecommerce agent errors example that is the entire dependency story.
 
 **How much of this is reusable?**  
-`src/infrai_observability.ts` is the sole piece meriting copy-paste into another system; the remaining files exist solely to make the sample executable in isolation.
+`src/infrai_observability.ts` is the only part worth copying; everything else exists to make the example runnable on its own.
